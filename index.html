@@ -145,6 +145,21 @@
   .chart-axis { display:flex; justify-content:space-between; margin-top:6px; font-size:11px; color:#8D9299; }
   .split-bar { display:flex; height:14px; border-radius:999px; overflow:hidden; margin:6px 0 10px; background:#EDEEF0; }
   .stat-empty { color:#9A9EA2; font-size:13px; }
+  .seg { display:flex; background:#E4E5E7; border-radius:10px; padding:3px; margin-bottom:12px; max-width:320px; }
+  .seg-btn { flex:1; border:none; background:none; padding:8px 10px; border-radius:8px; font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:0.04em; color:#63676C; cursor:pointer; }
+  .seg-btn.active { background:#1B1C1F; color:#fff; }
+  .tl { background:#fff; border:1px solid #E4E5E7; border-radius:14px; overflow:hidden; margin-bottom:14px; }
+  .tl-head { display:grid; grid-template-columns:44px repeat(4, 1fr); border-bottom:1px solid #E4E5E7; background:#F7F7F8; }
+  .tl-head div { padding:8px 2px; text-align:center; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:#63676C; }
+  .tl-grid { position:relative; display:grid; grid-template-columns:44px repeat(4, 1fr); }
+  .tl-axis { position:relative; }
+  .tl-axis span { position:absolute; right:6px; font-size:10px; color:#8D9299; font-family:"SFMono-Regular", Menlo, Consolas, monospace; }
+  .tl-lane { position:relative; border-left:1px solid #E4E5E7; }
+  .tl-bar { position:absolute; border-radius:6px; padding:3px 5px; overflow:hidden; font-size:10.5px; line-height:1.25; cursor:pointer; border-left:4px solid; box-sizing:border-box; color:#17181B; }
+  .tl-bar .t { font-weight:700; font-family:"SFMono-Regular", Menlo, Consolas, monospace; }
+  .tl-bar .l { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tl-now { position:absolute; left:44px; right:0; height:0; border-top:2px solid #B4102E; z-index:3; pointer-events:none; }
+  .unp-row { display:flex; justify-content:space-between; gap:8px; padding:10px 12px; border:1px solid #E4E5E7; background:#fff; border-radius:10px; margin-bottom:6px; font-size:13px; cursor:pointer; }
   .center-screen { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:0 24px; text-align:center; }
 
   .toast-wrap { position:fixed; top:10px; left:0; right:0; z-index:50; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; }
@@ -235,6 +250,9 @@
     "Замена воздушного фильтра", "Замена салонного фильтра"
   ];
   var MAX_PHOTOS = 6;
+  var POSTS = ["Пост 1", "Пост 2", "Пост 3", "Пост 4"];
+  var WORK_START = 8, WORK_END = 20;   // часы, в которых рисуется шкала времени (расширяется, если запись выходит за них)
+  var HOUR_PX = 52;
 
   var root = document.getElementById("app");
   var state = {
@@ -250,6 +268,7 @@
     formPhotos: [],
     formCarOptions: [],
     statsPeriod: "month",
+    calMode: "list",
     formTasks: []
   };
 
@@ -492,10 +511,57 @@
     return out;
   }
 
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function toMin(t) { var p = (t || "00:00").split(":"); return (+p[0] || 0) * 60 + (+p[1] || 0); }
+  function fromMin(m) { m = Math.max(0, Math.min(1439, m)); return pad2(Math.floor(m / 60)) + ":" + pad2(m % 60); }
+  function dayDiff(a, b) { return Math.round((Date.parse(b + "T00:00:00") - Date.parse(a + "T00:00:00")) / 86400000); }
+  function addDays(dateStr, n) {
+    var d = new Date(dateStr + "T00:00:00");
+    d.setDate(d.getDate() + n);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+  }
+  function endDateOf(b) { return (b.dateEnd && b.dateEnd > b.date) ? b.dateEnd : b.date; }
+  function endTimeOf(b) {
+    var sameDay = endDateOf(b) === b.date;
+    if (b.timeEnd && (!sameDay || toMin(b.timeEnd) > toMin(b.time))) return b.timeEnd;
+    return fromMin(toMin(b.time) + 60);   // если окончание не задано — считаем 1 час
+  }
+  // какой кусок записи приходится на конкретный день (для многодневных — первый день, середина, последний)
+  function daySegment(b, day) {
+    var ed = endDateOf(b);
+    var first = day === b.date, last = day === ed;
+    var fromM = first ? toMin(b.time) : WORK_START * 60;
+    var toM = last ? toMin(endTimeOf(b)) : WORK_END * 60;
+    if (toM <= fromM) toM = Math.min(1439, fromM + 60);
+    return { fromM: fromM, toM: toM, multi: ed > b.date, first: first, last: last,
+      dayNo: dayDiff(b.date, day) + 1, days: dayDiff(b.date, ed) + 1 };
+  }
+  function segText(b, seg) {
+    if (seg.multi) {
+      if (seg.first) return fromMin(seg.fromM) + " →";
+      if (seg.last) return "→ " + fromMin(seg.toM);
+      return "весь день";
+    }
+    return b.timeEnd ? fromMin(seg.fromM) + " – " + fromMin(seg.toM) : fromMin(seg.fromM);
+  }
+  function absMin(d, t) { return Math.floor(Date.parse(d + "T" + (t || "00:00") + ":00") / 60000); }
+  function findPostConflict(f) {
+    if (!f.post) return null;
+    var s = absMin(f.date, f.time), e = absMin(f.dateEnd, f.timeEnd);
+    var hit = null;
+    state.data.bookings.forEach(function (b) {
+      if (hit || b.id === f.id || b.status === "cancelled" || Number(b.post) !== Number(f.post)) return;
+      var bs = absMin(b.date, b.time), be = absMin(endDateOf(b), endTimeOf(b));
+      if (bs < e && be > s) hit = b;
+    });
+    return hit;
+  }
+
   function bookingsForDay() {
+    var d = state.selectedDate;
     return state.data.bookings
-      .filter(function (b) { return b.date === state.selectedDate; })
-      .sort(function (a, b) { return a.time.localeCompare(b.time); });
+      .filter(function (b) { return b.date <= d && d <= endDateOf(b); })
+      .sort(function (a, b) { return daySegment(a, d).fromM - daySegment(b, d).fromM; });
   }
 
   function getClientCarRecords(name, phone) {
@@ -555,6 +621,7 @@
   window.__app = {
     setView: function (v) { state.view = v; render(); },
     setStatsPeriod: function (p) { state.statsPeriod = p; render(); },
+    setCalMode: function (m) { state.calMode = m; render(); },
     selectDate: function (d) { state.selectedDate = d; render(); },
     setSearch: function (v) { state.search = v; render(); },
     toggleClient: function (key) { state.openClientKey = (state.openClientKey === key) ? null : key; render(); },
@@ -620,6 +687,18 @@
       if (state.saving) return;
       var f = readForm();
       if (!f.clientName.trim() || !f.date || !f.time) return;
+      if (!f.dateEnd || f.dateEnd < f.date) f.dateEnd = f.date;
+      if (!f.timeEnd) f.timeEnd = fromMin(toMin(f.time) + 60);
+      if (f.dateEnd === f.date && toMin(f.timeEnd) <= toMin(f.time)) {
+        showToast("Время окончания должно быть позже начала");
+        return;
+      }
+      var clash = findPostConflict(f);
+      if (clash) {
+        var who = (clash.clientName || "клиент") + ((clash.car || clash.plate) ? " (" + ((clash.car || "") + " " + (clash.plate || "")).trim() + ")" : "");
+        var when = clash.date + " " + clash.time + " — " + endDateOf(clash) + " " + endTimeOf(clash);
+        if (!window.confirm((POSTS[f.post - 1] || "Пост " + f.post) + " уже занят в это время:\n" + who + ", " + when + "\n\nВсё равно сохранить?")) return;
+      }
       var items = state.formPhotos.slice();
       var prev = state.data.bookings.filter(function (b) { return b.id === f.id; })[0];
       state.saving = true;
@@ -651,6 +730,29 @@
     pickStatus: function (k) {
       document.getElementById("f_status").value = k;
       highlightChip("statusChips", "data-status", k, true);
+    },
+    pickPost: function (v) {
+      document.getElementById("f_post").value = v;
+      highlightChip("postChips", "data-post", v);
+    },
+    onStartChange: function () {
+      var g = function (id) { return document.getElementById(id); };
+      if (!g("f_dateEnd").value || g("f_dateEnd").value < g("f_date").value) g("f_dateEnd").value = g("f_date").value;
+      syncEndTime();
+      highlightDays();
+    },
+    onEndChange: function () {
+      var g = function (id) { return document.getElementById(id); };
+      if (g("f_dateEnd").value && g("f_dateEnd").value < g("f_date").value) g("f_dateEnd").value = g("f_date").value;
+      syncEndTime();
+      highlightDays();
+    },
+    setDays: function (n) {
+      var g = function (id) { return document.getElementById(id); };
+      if (!g("f_date").value) return;
+      g("f_dateEnd").value = addDays(g("f_date").value, n - 1);
+      syncEndTime();
+      highlightDays();
     },
     toggleTask: function (t) {
       var idx = state.formTasks.indexOf(t);
@@ -887,6 +989,9 @@
       notes: g("f_notes").value,
       master: g("f_master").value,
       status: g("f_status").value,
+      dateEnd: g("f_dateEnd").value || g("f_date").value,
+      timeEnd: g("f_timeEnd").value,
+      post: g("f_post").value ? Number(g("f_post").value) : "",
       tasks: state.formTasks.slice()
     };
   }
@@ -969,6 +1074,89 @@
     }
   }
 
+  function layoutLane(items) {
+    items.sort(function (a, b) { return a.seg.fromM - b.seg.fromM || a.seg.toM - b.seg.toM; });
+    var groups = [], cur = null, curEnd = -1;
+    items.forEach(function (it) {
+      if (!cur || it.seg.fromM >= curEnd) { cur = { items: [], ends: [] }; groups.push(cur); curEnd = -1; }
+      var col = 0;
+      while (col < cur.ends.length && cur.ends[col] > it.seg.fromM) col++;
+      cur.ends[col] = it.seg.toM;
+      it.col = col;
+      cur.items.push(it);
+      curEnd = Math.max(curEnd, it.seg.toM);
+    });
+    groups.forEach(function (g) { g.items.forEach(function (it) { it.cols = g.ends.length; }); });
+  }
+
+  function renderPostsTimeline(list) {
+    var day = state.selectedDate;
+    var segs = list.filter(function (b) { return b.status !== "cancelled"; })
+      .map(function (b) { return { b: b, seg: daySegment(b, day) }; });
+    var placed = segs.filter(function (x) { var p = Number(x.b.post); return p >= 1 && p <= POSTS.length; });
+    var unplaced = segs.filter(function (x) { return placed.indexOf(x) === -1; });
+
+    var minM = WORK_START * 60, maxM = WORK_END * 60;
+    placed.forEach(function (x) { minM = Math.min(minM, x.seg.fromM); maxM = Math.max(maxM, x.seg.toM); });
+    var startH = Math.floor(minM / 60), endH = Math.min(24, Math.ceil(maxM / 60));
+    var gridH = (endH - startH) * HOUR_PX;
+
+    var html = '<div class="tl"><div class="tl-head"><div></div>';
+    POSTS.forEach(function (name) { html += '<div>' + esc(name) + '</div>'; });
+    html += '</div><div class="tl-grid" style="height:' + gridH + 'px;">';
+
+    html += '<div class="tl-axis">';
+    for (var h = startH; h < endH; h++) {
+      html += '<span style="top:' + ((h - startH) * HOUR_PX + 2) + 'px;">' + pad2(h) + ':00</span>';
+    }
+    html += '</div>';
+
+    var grid = 'background-image:repeating-linear-gradient(to bottom,#E4E5E7 0,#E4E5E7 1px,transparent 1px,transparent ' + HOUR_PX + 'px);';
+    POSTS.forEach(function (name, idx) {
+      var items = placed.filter(function (x) { return Number(x.b.post) === idx + 1; });
+      layoutLane(items);
+      html += '<div class="tl-lane" style="' + grid + '">';
+      items.forEach(function (it) {
+        var b = it.b, seg = it.seg, s = STATUS[b.status] || STATUS.planned;
+        var top = (seg.fromM - startH * 60) / 60 * HOUR_PX;
+        var h2 = Math.max(22, (seg.toM - seg.fromM) / 60 * HOUR_PX - 2);
+        var carLabel = ((b.brand ? b.brand + " " : "") + (b.car || "")).trim() || b.plate || "";
+        var range = fromMin(seg.fromM) + "–" + fromMin(seg.toM) + (seg.multi ? " д" + seg.dayNo + "/" + seg.days : "");
+        var full = range + " · " + (b.clientName || "") + (carLabel ? " · " + carLabel : "") + (b.plate ? " · " + b.plate : "");
+        html += '<div class="tl-bar" title="' + esc(full) + '" onclick="__app.openEditForm(\'' + b.id + '\')" ' +
+          'style="top:' + top + 'px;height:' + h2 + 'px;left:calc(' + (it.col * 100 / it.cols) + '% + 2px);width:calc(' + (100 / it.cols) + '% - 4px);background:' + s.bg + ';border-left-color:' + s.color + ';">' +
+          '<div class="t">' + esc(range) + '</div>';
+        if (h2 >= 38) html += '<div class="l">' + esc(carLabel) + '</div>';
+        if (h2 >= 52 && b.plate && carLabel !== b.plate) html += '<div class="l">' + esc(b.plate) + '</div>';
+        if (h2 >= 66) html += '<div class="l">' + esc(b.clientName || "") + '</div>';
+        html += '</div>';
+      });
+      html += '</div>';
+    });
+
+    if (day === todayStr()) {
+      var now = new Date(), nm = now.getHours() * 60 + now.getMinutes();
+      if (nm >= startH * 60 && nm <= endH * 60) {
+        html += '<div class="tl-now" style="top:' + ((nm - startH * 60) / 60 * HOUR_PX) + 'px;"></div>';
+      }
+    }
+    html += '</div></div>';
+
+    if (!placed.length) {
+      html += '<div class="stat-empty" style="margin-bottom:12px;">На этот день нет записей с назначенным постом. Выберите «Пост» в записи — она появится на схеме.</div>';
+    }
+    if (unplaced.length) {
+      html += '<div class="stat-title" style="margin-top:6px;">Без поста (' + unplaced.length + ')</div>';
+      unplaced.forEach(function (x) {
+        var b = x.b;
+        var carLabel = ((b.brand ? b.brand + " " : "") + (b.car || "")).trim() || b.plate || "";
+        html += '<div class="unp-row" onclick="__app.openEditForm(\'' + b.id + '\')"><div><b>' + esc(b.clientName || "") + '</b>' + (carLabel ? ' · ' + esc(carLabel) : '') + '</div>' +
+          '<div class="mono" style="color:#63676C;white-space:nowrap;">' + esc(segText(b, x.seg)) + '</div></div>';
+      });
+    }
+    return html;
+  }
+
   function renderCalendar() {
     var html = '<div class="day-strip">';
     html += '<div style="position:sticky;left:0;z-index:3;background:#fff;flex-shrink:0;">' +
@@ -985,12 +1173,21 @@
     html += '</div>';
 
     html += '<div class="content">';
+    html += '<div class="seg">' +
+      '<button class="seg-btn' + (state.calMode === "list" ? ' active' : '') + '" onclick="__app.setCalMode(\'list\')">Список</button>' +
+      '<button class="seg-btn' + (state.calMode === "posts" ? ' active' : '') + '" onclick="__app.setCalMode(\'posts\')">По постам</button></div>';
     var list = bookingsForDay();
     var wordForms = list.length === 1 ? "запись" : "записей";
     html += '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">';
     html += '<div class="day-summary" style="margin-bottom:0;">' + list.length + ' ' + wordForms + ' на ' + esc(fmtDateLabel(state.selectedDate)) + '</div>';
     html += '<button onclick="__app.cleanupOld()" style="border:none;background:none;color:#9DA3A8;font-size:11px;text-transform:uppercase;letter-spacing:0.03em;cursor:pointer;">🗑 Старые записи</button>';
     html += '</div>';
+
+    if (state.calMode === "posts") {
+      html += renderPostsTimeline(list);
+      html += '</div>';
+      return html;
+    }
 
     if (list.length === 0) {
       html += '<div class="empty-state">🔧<br/>На этот день пока нет записей</div>';
@@ -999,10 +1196,11 @@
     html += '<div class="ticket-grid">';
     list.forEach(function (b) {
       var s = STATUS[b.status] || STATUS.planned;
+      var seg = daySegment(b, state.selectedDate);
       html += '<div class="ticket" style="border-left:5px solid ' + s.color + ';">';
       html += '<div class="ticket-body">';
       html += '<div class="ticket-top">';
-      html += '<div class="ticket-time mono">🕐 ' + esc(b.time) + '</div>';
+      html += '<div class="ticket-time mono">🕐 ' + esc(segText(b, seg)) + '</div>';
       html += '<button class="status-pill" style="background:' + s.bg + ';color:' + s.color + ';" onclick="__app.cycleStatus(\'' + b.id + '\')">' + esc(s.label) + '</button>';
       html += '</div>';
       html += '<div class="ticket-name">' + esc(b.clientName) + '</div>';
@@ -1014,6 +1212,11 @@
       }
       if (b.vin) html += '<span class="mono">VIN ' + esc(b.vin) + '</span>';
       if (b.mileage) html += '<span>🛣️ ' + esc(b.mileage) + ' км</span>';
+      if (b.post) html += '<span>🔩 ' + esc(POSTS[b.post - 1] || ("Пост " + b.post)) + '</span>';
+      if (seg.multi) {
+        var edd = endDateOf(b);
+        html += '<span>📆 день ' + seg.dayNo + ' из ' + seg.days + ' · до ' + esc(edd.slice(8, 10) + '.' + edd.slice(5, 7)) + ' ' + esc(endTimeOf(b)) + '</span>';
+      }
       if (b.master) html += '<span>👤 ' + esc(b.master) + '</span>';
       html += '</div>';
       if (b.service) html += '<div class="ticket-service">' + esc(b.service) + '</div>';
@@ -1204,7 +1407,7 @@
           var s = STATUS[b.status] || STATUS.planned;
           var taskLabel = (b.tasks && b.tasks.length) ? b.tasks.join(", ") : (b.service || "—");
           var photoTag = bookingPhotoCount(b) ? ' 📷' + bookingPhotoCount(b) : '';
-          html += '<div class="history-row" style="cursor:pointer;" onclick="__app.openEditForm(\'' + b.id + '\')"><div><span class="mono" style="color:#5C645C;">' + esc(b.date) + ' ' + esc(b.time) + '</span> ' + esc(taskLabel) + esc(photoTag) + '</div>';
+          html += '<div class="history-row" style="cursor:pointer;" onclick="__app.openEditForm(\'' + b.id + '\')"><div><span class="mono" style="color:#5C645C;">' + esc(b.date) + (endDateOf(b) > b.date ? ' → ' + esc(endDateOf(b)) : ' ' + esc(b.time)) + '</span> ' + esc(taskLabel) + esc(photoTag) + '</div>';
           html += '<span class="status-pill" style="background:' + s.bg + ';color:' + s.color + ';">' + esc(s.label) + '</span><span style="color:#C9CCCF;margin-left:6px;">›</span></div>';
         });
         html += '</div>';
@@ -1225,9 +1428,24 @@
     html += '<div class="modal-body">';
 
     html += '<div class="field-row">';
-    html += '<div class="field"><label>Дата</label><input id="f_date" type="date" class="input"/></div>';
-    html += '<div class="field"><label>Время</label><input id="f_time" type="time" class="input"/></div>';
+    html += '<div class="field"><label>Дата начала</label><input id="f_date" type="date" class="input" onchange="__app.onStartChange()"/></div>';
+    html += '<div class="field"><label>Время начала</label><input id="f_time" type="time" class="input" onchange="__app.onStartChange()"/></div>';
     html += '</div>';
+    html += '<div class="field-row">';
+    html += '<div class="field"><label>Дата окончания</label><input id="f_dateEnd" type="date" class="input" onchange="__app.onEndChange()"/></div>';
+    html += '<div class="field"><label>Время окончания</label><input id="f_timeEnd" type="time" class="input" onchange="__app.onEndChange()"/></div>';
+    html += '</div>';
+    html += '<div class="field"><label>На сколько дней</label><div class="chip-row" id="daysChips">';
+    [[1, "1 день"], [2, "2 дня"], [3, "3 дня"], [5, "5 дней"]].forEach(function (x) {
+      html += '<button type="button" class="chip" data-days="' + x[0] + '" onclick="__app.setDays(' + x[0] + ')">' + x[1] + '</button>';
+    });
+    html += '</div></div>';
+    html += '<div class="field"><label>Пост</label><div class="chip-row" id="postChips">';
+    html += '<button type="button" class="chip" data-post="" onclick="__app.pickPost(\'\')">Не назначен</button>';
+    POSTS.forEach(function (name, i) {
+      html += '<button type="button" class="chip" data-post="' + (i + 1) + '" onclick="__app.pickPost(\'' + (i + 1) + '\')">' + esc(name) + '</button>';
+    });
+    html += '</div><input type="hidden" id="f_post" value=""/></div>';
 
     html += '<div class="field" style="position:relative;"><label>Имя клиента *</label><input id="f_clientName" class="input" placeholder="Например, Дмитрий" autocomplete="off" oninput="__app.onClientNameInput(this.value)" onfocus="__app.onClientNameInput(this.value)" onblur="setTimeout(function(){var e=document.getElementById(\'clientSuggest\'); if(e) e.innerHTML=\'\';},200)"/><div id="clientSuggest" style="position:absolute;top:100%;left:0;right:0;z-index:10;background:#fff;border:1px solid #DEE0E3;border-radius:9px;margin-top:4px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.1);"></div></div>';
     html += '<div class="field"><label>Телефон</label><input id="f_phone" class="input" placeholder="+7 900 000-00-00"/></div>';
@@ -1292,6 +1510,8 @@
     var pre = (!f && state.prefillClient) ? state.prefillClient : null;
     g("f_date").value = f ? f.date : state.selectedDate;
     g("f_time").value = f ? f.time : "10:00";
+    g("f_dateEnd").value = f ? endDateOf(f) : state.selectedDate;
+    g("f_timeEnd").value = f ? endTimeOf(f) : "11:00";
     g("f_clientName").value = f ? f.clientName : (pre ? pre.clientName : "");
     g("f_phone").value = f ? f.phone : (pre ? pre.phone : "");
     g("f_car").value = f ? f.car : (pre ? pre.car : "");
@@ -1315,7 +1535,24 @@
     highlightChip("statusChips", "data-status", status, true);
     highlightMultiChip("taskChips", "data-task", state.formTasks);
     renderPhotoStrip();
+    var postVal = f && f.post ? String(f.post) : "";
+    g("f_post").value = postVal;
+    highlightChip("postChips", "data-post", postVal);
+    highlightDays();
     state.prefillClient = null;
+  }
+
+  function highlightDays() {
+    var g = function (id) { return document.getElementById(id); };
+    var d = g("f_date"), de = g("f_dateEnd");
+    if (!d || !de || !d.value || !de.value) return;
+    highlightChip("daysChips", "data-days", String(dayDiff(d.value, de.value) + 1));
+  }
+  function syncEndTime() {
+    var g = function (id) { return document.getElementById(id); };
+    if (g("f_dateEnd").value === g("f_date").value && toMin(g("f_timeEnd").value) <= toMin(g("f_time").value)) {
+      g("f_timeEnd").value = fromMin(toMin(g("f_time").value) + 60);
+    }
   }
 
   function highlightChip(containerId, attr, value, isStatus) {
