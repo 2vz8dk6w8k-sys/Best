@@ -46,10 +46,11 @@
   }
   .header-title { color:#fff; font-weight:700; font-size:17px; text-transform:uppercase; letter-spacing:0.06em; line-height:1.1; }
   .header-sub { color:#8D9299; font-size:10px; text-transform:uppercase; letter-spacing:0.14em; margin-top:1px; }
-  .tabs { display:flex; gap:4px; margin-top:14px; }
-  .tab-btn { border:none; background:transparent; color:#8D9299; font-weight:600; font-size:13px;
-    text-transform:uppercase; letter-spacing:0.04em;
-    padding:10px 14px; border-radius:8px 8px 0 0; cursor:pointer; }
+  .tabs { display:flex; gap:2px; margin-top:14px; overflow-x:auto; white-space:nowrap; scrollbar-width:none; }
+  .tabs::-webkit-scrollbar { display:none; }
+  .tab-btn { flex-shrink:0; border:none; background:transparent; color:#8D9299; font-weight:600; font-size:12px;
+    text-transform:uppercase; letter-spacing:0.03em;
+    padding:10px 10px; border-radius:8px 8px 0 0; cursor:pointer; }
   .tab-btn.active { background:#EDEEF0; color:#17181B; }
 
   .err-banner { text-align:center; font-size:12px; padding:8px; background:#B4102E; color:#fff; }
@@ -160,6 +161,15 @@
   .tl-bar .l { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .tl-now { position:absolute; left:44px; right:0; height:0; border-top:2px solid #B4102E; z-index:3; pointer-events:none; }
   .unp-row { display:flex; justify-content:space-between; gap:8px; padding:10px 12px; border:1px solid #E4E5E7; background:#fff; border-radius:10px; margin-bottom:6px; font-size:13px; cursor:pointer; }
+  .month-nav { display:flex; align-items:center; justify-content:space-between; background:#fff; border:1px solid #E4E5E7; border-radius:12px; padding:4px; margin-bottom:12px; font-weight:700; }
+  .month-nav button { border:none; background:none; font-size:22px; width:44px; height:36px; cursor:pointer; color:#17181B; }
+  .log-sec { display:flex; align-items:center; justify-content:space-between; margin:18px 0 6px; padding:8px 12px; background:#1B1C1F; color:#fff; border-radius:10px; font-weight:700; font-size:13px; text-transform:uppercase; letter-spacing:0.04em; }
+  .log-sec b { background:#B4102E; border-radius:999px; padding:1px 9px; font-size:12px; }
+  .log-date { margin:12px 0 6px 2px; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#63676C; }
+  .log-entry { background:#fff; border:1px solid #E4E5E7; border-radius:12px; padding:12px 14px; margin-bottom:8px; }
+  .log-car { font-weight:700; }
+  .log-work { margin-top:4px; font-size:14px; white-space:pre-wrap; color:#303236; }
+  .log-actions { margin-top:8px; display:flex; gap:14px; }
   .center-screen { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:0 24px; text-align:center; }
 
   .toast-wrap { position:fixed; top:10px; left:0; right:0; z-index:50; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; }
@@ -269,6 +279,13 @@
     formCarOptions: [],
     statsPeriod: "month",
     calMode: "list",
+    logMonth: todayStr().slice(0, 7),
+    logMaster: "all",
+    logEntries: [],
+    logDraft: null,
+    logSubMonth: "",
+    logLoading: false,
+    logError: "",
     formTasks: []
   };
 
@@ -306,6 +323,7 @@
   }
 
   function init() {
+    try { var savedMaster = localStorage.getItem("bestLogMaster"); if (savedMaster) state.logMaster = savedMaster; } catch (e) {}
     try {
       firebase.initializeApp(firebaseConfig);
       db = firebase.firestore();
@@ -619,9 +637,65 @@
 
   // ---- Actions exposed on window for inline handlers ----
   window.__app = {
-    setView: function (v) { state.view = v; render(); },
+    setView: function (v) { state.view = v; if (v === "log") subscribeLog(state.logMonth); render(); },
     setStatsPeriod: function (p) { state.statsPeriod = p; render(); },
     setCalMode: function (m) { state.calMode = m; render(); },
+    setLogMaster: function (i) {
+      var name = i < 0 ? "all" : state.data.masters[i];
+      if (name === undefined) return;
+      state.logMaster = name;
+      try { localStorage.setItem("bestLogMaster", name); } catch (e) {}
+      if (state.logDraft && state.logDraft.id) state.logDraft = logDraftNew();
+      render();
+    },
+    changeLogMonth: function (n) {
+      state.logMonth = shiftMonth(state.logMonth, n);
+      subscribeLog(state.logMonth);
+      render();
+    },
+    onLogInput: function (field, value) {
+      if (!state.logDraft) state.logDraft = logDraftNew();
+      state.logDraft[field] = value;
+    },
+    saveLogEntry: function () {
+      var d = state.logDraft || logDraftNew();
+      var master = logEffectiveMaster();
+      if (master === "all") { showToast("Выберите механика"); return; }
+      var car = (d.car || "").trim(), work = (d.work || "").trim();
+      if (!d.date) { showToast("Укажите дату"); return; }
+      if (!car || !work) { showToast("Заполните авто и работу"); return; }
+      var existing = d.id ? state.logEntries.filter(function (e) { return e.id === d.id; })[0] : null;
+      var id = d.id || newLogId();
+      var payload = { master: master, date: d.date, car: car, work: work,
+        createdAt: (existing && existing.createdAt) ? existing.createdAt : Date.now(), updatedAt: Date.now() };
+      db.collection("garage-worklog").doc(id).set(payload).catch(function () { showToast("Не удалось сохранить запись журнала"); });
+      state.logDraft = logDraftNew(d.date);
+      var entryMonth = d.date.slice(0, 7);
+      if (entryMonth !== state.logMonth) {
+        state.logMonth = entryMonth;
+        subscribeLog(entryMonth);
+        showToast("Записано в журнал: " + logMonthLabel(entryMonth).toLowerCase());
+      }
+      render();
+    },
+    editLogEntry: function (id) {
+      var e = state.logEntries.filter(function (x) { return x.id === id; })[0];
+      if (!e) return;
+      state.logMaster = e.master;
+      state.logDraft = { id: e.id, date: e.date, car: e.car, work: e.work };
+      render();
+      try { window.scrollTo(0, 0); } catch (err) {}
+    },
+    cancelLogEdit: function () { state.logDraft = logDraftNew(); render(); },
+    deleteLogEntry: function (id) {
+      if (!window.confirm("Удалить эту запись из журнала? Это действие нельзя отменить.")) return;
+      db.collection("garage-worklog").doc(id).delete().catch(function () { showToast("Не удалось удалить запись"); });
+      if (state.logDraft && state.logDraft.id === id) state.logDraft = logDraftNew();
+    },
+    copyLog: function () {
+      var text = buildLogText(logEffectiveMaster(), state.logMonth);
+      copyText(text, function () { showToast("Список скопирован"); });
+    },
     selectDate: function (d) { state.selectedDate = d; render(); },
     setSearch: function (v) { state.search = v; render(); },
     toggleClient: function (key) { state.openClientKey = (state.openClientKey === key) ? null : key; render(); },
@@ -1039,11 +1113,12 @@
     html += '<button class="tab-btn ' + (state.view === "calendar" ? "active" : "") + '" onclick="__app.setView(\'calendar\')">Календарь</button>';
     html += '<button class="tab-btn ' + (state.view === "clients" ? "active" : "") + '" onclick="__app.setView(\'clients\')">Клиенты</button>';
     html += '<button class="tab-btn ' + (state.view === "stats" ? "active" : "") + '" onclick="__app.setView(\'stats\')">Статистика</button>';
+    html += '<button class="tab-btn ' + (state.view === "log" ? "active" : "") + '" onclick="__app.setView(\'log\')">Журнал</button>';
     html += '</div></div>';
 
-    html += state.view === "calendar" ? renderCalendar() : (state.view === "stats" ? renderStats() : renderClients());
+    html += state.view === "calendar" ? renderCalendar() : (state.view === "stats" ? renderStats() : (state.view === "log" ? renderLog() : renderClients()));
 
-    html += '<button class="fab" onclick="__app.openNewForm()">+</button>';
+    if (state.view !== "log") html += '<button class="fab" onclick="__app.openNewForm()">+</button>';
 
     var formWasOpen = !!document.getElementById("f_clientName");
     if (state.showForm) html += renderForm();
@@ -1066,6 +1141,11 @@
 
     if (state.showForm && !formWasOpen) {
       setFormValues(state.editBooking);
+    }
+
+    if (state.view === "log") {
+      var lw = document.getElementById("logWork");
+      if (lw) { lw.style.height = "auto"; lw.style.height = lw.scrollHeight + "px"; }
     }
 
     if (state.view === "calendar") {
@@ -1376,6 +1456,159 @@
 
     html += '</div>';
     return html;
+  }
+
+  var logUnsub = null;
+  var MONTHS_NOM = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+  var MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+  function logMonthLabel(m) { var p = m.split("-"); return MONTHS_NOM[+p[1] - 1] + " " + p[0]; }
+  function shiftMonth(m, n) { var p = m.split("-"); var d = new Date(+p[0], +p[1] - 1 + n, 1); return d.getFullYear() + "-" + pad2(d.getMonth() + 1); }
+  function fmtDayLong(ds) { var p = ds.split("-"); return (+p[2]) + " " + MONTHS_GEN[+p[1] - 1]; }
+  function newLogId() { return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+  function logDraftNew(date) { return { id: null, date: date || todayStr(), car: "", work: "" }; }
+  function logEffectiveMaster() {
+    var m = state.logMaster;
+    if (m !== "all" && state.data.masters.indexOf(m) === -1 && !(state.logDraft && state.logDraft.id)) return "all";
+    return m;
+  }
+
+  // журнал грузится только за выбранный месяц и только когда открыта вкладка — чтобы не тратить трафик и лимиты базы
+  function subscribeLog(month) {
+    if (!db) return;
+    if (logUnsub && state.logSubMonth === month) return;
+    if (logUnsub) { try { logUnsub(); } catch (e) {} logUnsub = null; }
+    state.logSubMonth = month;
+    state.logEntries = [];
+    state.logLoading = true;
+    state.logError = "";
+    logUnsub = db.collection("garage-worklog").where("date", ">=", month + "-01").where("date", "<=", month + "-31")
+      .onSnapshot(function (snap) {
+        var arr = [];
+        snap.forEach(function (doc) { var d = doc.data(); d.id = doc.id; arr.push(d); });
+        state.logEntries = arr;
+        state.logLoading = false;
+        if (state.view === "log") render();
+      }, function (err) {
+        state.logLoading = false;
+        state.logError = "Не удалось загрузить журнал: " + (err && err.message ? err.message : err);
+        if (state.view === "log") render();
+      });
+  }
+
+  function groupLogByDate(list, desc) {
+    var map = {};
+    list.forEach(function (e) { (map[e.date] = map[e.date] || []).push(e); });
+    var dates = Object.keys(map).sort();
+    if (desc) dates.reverse();
+    return dates.map(function (d) {
+      return { date: d, items: map[d].sort(function (a, b) { return (a.createdAt || 0) - (b.createdAt || 0); }) };
+    });
+  }
+
+  function logEntryHtml(e) {
+    return '<div class="log-entry"><div class="log-car">' + esc(e.car) + '</div>' +
+      '<div class="log-work">' + esc(e.work) + '</div>' +
+      '<div class="log-actions">' +
+      '<button class="link-btn" style="color:#1B1C1F;" onclick="__app.editLogEntry(\'' + e.id + '\')">Изменить</button>' +
+      '<button class="link-btn" style="color:#B4102E;" onclick="__app.deleteLogEntry(\'' + e.id + '\')">Удалить</button>' +
+      '</div></div>';
+  }
+
+  function renderLog() {
+    if (!state.logDraft) state.logDraft = logDraftNew();
+    var masters = state.data.masters;
+    var master = logEffectiveMaster();
+    var all = master === "all";
+    var html = '<div class="content">';
+
+    html += '<div class="chip-row" style="margin-bottom:12px;">';
+    html += '<button type="button" class="chip' + (all ? ' selected' : '') + '" onclick="__app.setLogMaster(-1)">Все</button>';
+    masters.forEach(function (m, i) {
+      html += '<button type="button" class="chip' + (master === m ? ' selected' : '') + '" onclick="__app.setLogMaster(' + i + ')">' + esc(m) + '</button>';
+    });
+    html += '</div>';
+
+    html += '<div class="month-nav"><button onclick="__app.changeLogMonth(-1)">‹</button><div>' + esc(logMonthLabel(state.logMonth)) + '</div><button onclick="__app.changeLogMonth(1)">›</button></div>';
+
+    if (state.logError) html += '<div class="stat-empty" style="color:#B8452F;margin-bottom:10px;">' + esc(state.logError) + '</div>';
+
+    if (!all) {
+      var d = state.logDraft, editing = !!d.id;
+      html += '<div class="stat-section"><div class="stat-title">' + (editing ? 'Изменить запись' : 'Новая запись · ' + esc(master)) + '</div>' +
+        '<div class="field"><label>Дата</label><input id="logDate" type="date" class="input" value="' + esc(d.date) + '" oninput="__app.onLogInput(\'date\', this.value)" onchange="__app.onLogInput(\'date\', this.value)"/></div>' +
+        '<div class="field"><label>Авто (марка, цвет, номер)</label><input id="logCar" class="input" autocomplete="off" value="' + esc(d.car) + '" placeholder="Например, Е класс чёрный в005хр134" oninput="__app.onLogInput(\'car\', this.value)"/></div>' +
+        '<div class="field"><label>Что сделано</label><textarea id="logWork" class="input" rows="3" style="resize:vertical;min-height:80px;" placeholder="Замена АКБ, замена катушки зажигания…" oninput="__app.onLogInput(\'work\', this.value); this.style.height=\'auto\'; this.style.height=this.scrollHeight+\'px\';">' + esc(d.work) + '</textarea></div>' +
+        '<button class="save-btn" onclick="__app.saveLogEntry()">' + (editing ? '✓ Сохранить' : '+ Добавить в журнал') + '</button>' +
+        (editing ? '<button class="add-btn" style="width:100%;margin-top:8px;padding:11px;" onclick="__app.cancelLogEdit()">Отмена</button>' : '') +
+        '</div>';
+    } else {
+      html += '<div class="stat-empty" style="margin-bottom:12px;">Выберите механика, чтобы добавить работу.</div>';
+    }
+
+    var list = all ? state.logEntries : state.logEntries.filter(function (e) { return e.master === master; });
+    html += '<div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 8px;">' +
+      '<div class="stat-title" style="margin:0;">Записей за месяц: ' + list.length + '</div>' +
+      '<button class="period-btn" onclick="__app.copyLog()">📋 Скопировать</button></div>';
+
+    if (state.logLoading && !list.length) {
+      html += '<div class="stat-empty">Загрузка журнала…</div>';
+    } else if (all) {
+      var names = masters.slice();
+      state.logEntries.forEach(function (e) { if (names.indexOf(e.master) === -1) names.push(e.master); });
+      names.forEach(function (name) {
+        var items = list.filter(function (e) { return e.master === name; });
+        html += '<div class="log-sec"><span>' + esc(name) + '</span><b>' + items.length + '</b></div>';
+        if (!items.length) html += '<div class="stat-empty" style="margin:0 0 6px 2px;">нет записей</div>';
+        groupLogByDate(items, true).forEach(function (g) {
+          html += '<div class="log-date">' + esc(fmtDayLong(g.date)) + '</div>';
+          g.items.forEach(function (e) { html += logEntryHtml(e); });
+        });
+      });
+    } else if (!list.length) {
+      html += '<div class="stat-empty">В этом месяце записей пока нет.</div>';
+    } else {
+      groupLogByDate(list, true).forEach(function (g) {
+        html += '<div class="log-date">' + esc(fmtDayLong(g.date)) + '</div>';
+        g.items.forEach(function (e) { html += logEntryHtml(e); });
+      });
+    }
+    html += '</div>';
+    return html;
+  }
+
+  // текст в том же виде, как в заметках: дата, потом пары «авто / работа»
+  function buildLogText(master, month) {
+    var names = master === "all" ? state.data.masters.slice() : [master];
+    if (master === "all") state.logEntries.forEach(function (e) { if (names.indexOf(e.master) === -1) names.push(e.master); });
+    return names.map(function (name) {
+      var items = state.logEntries.filter(function (e) { return e.master === name; });
+      var lines = [name + " — " + logMonthLabel(month).toLowerCase() + " · записей: " + items.length];
+      if (!items.length) lines.push("(записей нет)");
+      groupLogByDate(items, false).forEach(function (g) {
+        lines.push("");
+        lines.push(fmtDayLong(g.date));
+        g.items.forEach(function (e) { lines.push(e.car); lines.push(e.work); });
+      });
+      return lines.join("\n");
+    }).join("\n\n");
+  }
+
+  function copyText(text, done) {
+    function fallback() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus(); ta.select();
+        var ok = document.execCommand && document.execCommand("copy");
+        ta.remove();
+        if (ok) done(); else showToast("Не удалось скопировать");
+      } catch (e) { showToast("Не удалось скопировать"); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else fallback();
   }
 
   function renderClients() {
